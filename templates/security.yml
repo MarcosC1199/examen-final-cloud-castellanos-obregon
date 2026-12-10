@@ -1,0 +1,87 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Stack 3 - Security. Security Groups para la EC2 publica (estatica),
+  el Application Load Balancer y las instancias del Auto Scaling Group.
+
+Parameters:
+  StudentName:
+    Type: String
+    Description: Nombre-Apellido del estudiante (ej. Wilder-Andres)
+    AllowedPattern: '^[A-Za-z0-9-]+$'
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC donde se crean los Security Groups
+
+Resources:
+  # 1) EC2 publica con Elastic IP: HTTP/HTTPS abierto a Internet
+  EC2SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub 'SG-EC2-${StudentName}'
+      GroupDescription: Acceso HTTP y HTTPS publico para la EC2 estatica
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - Description: HTTP desde Internet
+          IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+        - Description: HTTPS desde Internet
+          IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: !Sub 'SG-EC2-${StudentName}'
+
+  # 2) Application Load Balancer: unico punto de entrada publico
+  ALBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub 'SG-ALB-${StudentName}'
+      GroupDescription: Acceso HTTP publico al Application Load Balancer
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - Description: HTTP desde Internet
+          IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: !Sub 'SG-ALB-${StudentName}'
+
+  # 3) Instancias del ASG: SOLO aceptan trafico que venga del ALB
+  WebASGSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub 'SG-ASG-${StudentName}'
+      GroupDescription: HTTP solo desde el Security Group del ALB
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - Description: HTTP solo desde el ALB
+          IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourceSecurityGroupId: !Ref ALBSecurityGroup
+      Tags:
+        - Key: Name
+          Value: !Sub 'SG-ASG-${StudentName}'
+
+Outputs:
+  EC2SecurityGroupId:
+    Description: Security Group de la EC2 publica
+    Value: !Ref EC2SecurityGroup
+    Export:
+      Name: !Sub '${StudentName}-SG-EC2Id'
+  ALBSecurityGroupId:
+    Description: Security Group del Application Load Balancer
+    Value: !Ref ALBSecurityGroup
+    Export:
+      Name: !Sub '${StudentName}-SG-ALBId'
+  WebASGSecurityGroupId:
+    Description: Security Group de las instancias del ASG
+    Value: !Ref WebASGSecurityGroup
+    Export:
+      Name: !Sub '${StudentName}-SG-WebASGId'
