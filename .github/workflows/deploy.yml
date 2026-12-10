@@ -1,0 +1,157 @@
+name: Deploy - Infraestructura AWS
+
+# Solo se despliega desde main (al hacer merge del PR develop -> main)
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aws-infraestructura
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-1
+  # >>> CAMBIAR por su Nombre-Apellido (sin tildes ni espacios) <<<
+  STUDENT: Castellanos-Obregon
+
+jobs:
+  deploy:
+    name: Deploy
+    # Doble control: condicion del job + environment restringido a main
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar credenciales de AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Validar plantillas CloudFormation
+        run: |
+          for t in templates/*.yml; do
+            echo "Validando $t"
+            aws cloudformation validate-template --template-body "file://$t" > /dev/null
+          done
+
+      - name: Obtener VPC y subredes por defecto
+        run: |
+          VPC_ID=$(aws ec2 describe-vpcs --filters Name=isDefault,Values=true \
+                   --query 'Vpcs[0].VpcId' --output text)
+          if [ "$VPC_ID" = "None" ] || [ -z "$VPC_ID" ]; then
+            echo "::error::No existe una VPC por defecto en $AWS_REGION. Creela con: aws ec2 create-default-vpc"
+            exit 1
+          fi
+          SUBNETS=$(aws ec2 describe-subnets \
+                    --filters Name=vpc-id,Values="$VPC_ID" Name=default-for-az,Values=true \
+                    --query 'sort_by(Subnets,&AvailabilityZone)[0:2].SubnetId' --output text | tr '\t' ',')
+          STUDENT_LOWER=$(echo "$STUDENT" | tr '[:upper:]' '[:lower:]')
+          echo "VPC_ID=$VPC_ID"               >> "$GITHUB_ENV"
+          echo "SUBNETS=$SUBNETS"             >> "$GITHUB_ENV"
+          echo "SUBNET_1=${SUBNETS%%,*}"      >> "$GITHUB_ENV"
+          echo "STUDENT_LOWER=$STUDENT_LOWER" >> "$GITHUB_ENV"
+          echo "VPC: $VPC_ID | Subredes: $SUBNETS"
+
+      - name: Deploy S3 Stack
+        run: |
+          aws cloudformation deploy \
+            --stack-name "S3-$STUDENT" \
+            --template-file templates/s3.yml \
+            --parameter-overrides StudentName="$STUDENT" StudentNameLower="$STUDENT_LOWER" \
+            --tags Owner="$STUDENT" Project=ExamenFinal \
+            --no-fail-on-empty-changeset \
+          || { aws cloudformation describe-stack-events --stack-name "S3-$STUDENT" --max-items 15 \
+                 --query 'StackEvents[].[ResourceStatus,LogicalResourceId,ResourceStatusReason]' --output table; exit 1; }
+          BUCKET=$(aws cloudformation describe-stacks --stack-name "S3-$STUDENT" \
+                   --query "Stacks[0].Outputs[?OutputKey=='BucketName'].OutputValue" --output text)
+          echo "BUCKET=$BUCKET" >> "$GITHUB_ENV"
+
+      - name: Subir aplicacion web (.zip) y crear carpetas de logs
+        run: |
+          cd web && zip -r ../app.zip . && cd ..
+          aws s3 cp app.zip "s3://$BUCKET/app/app.zip"
+          aws s3api put-object --bucket "$BUCKET" --key logs/deploy/ > /dev/null
+          aws s3api put-object --bucket "$BUCKET" --key logs/debug/  > /dev/null
+          aws s3 ls "s3://$BUCKET/" --recursive
+
+      - name: Deploy IAM Stack
+        run: |
+          aws cloudformation deploy \
+            --stack-name "IAM-$STUDENT" \
+            --template-file templates/iam.yml \
+            --parameter-overrides StudentName="$STUDENT" \
+            --capabilities CAPABILITY_NAMED_IAM \
+            --tags Owner="$STUDENT" Project=ExamenFinal \
+            --no-fail-on-empty-changeset \
+          || { aws cloudformation describe-stack-events --stack-name "IAM-$STUDENT" --max-items 15 \
+                 --query 'StackEvents[].[ResourceStatus,LogicalResourceId,ResourceStatusReason]' --output table; exit 1; }
+
+      - name: Deploy Security Stack
+        run: |
+          aws cloudformation deploy \
+            --stack-name "SecurityGroups-$STUDENT" \
+            --template-file templates/security.yml \
+            --parameter-overrides StudentName="$STUDENT" VpcId="$VPC_ID" \
+            --tags Owner="$STUDENT" Project=ExamenFinal \
+            --no-fail-on-empty-changeset \
+          || { aws cloudformation describe-stack-events --stack-name "SecurityGroups-$STUDENT" --max-items 15 \
+                 --query 'StackEvents[].[ResourceStatus,LogicalResourceId,ResourceStatusReason]' --output table; exit 1; }
+
+      - name: Deploy EC2 Stack
+        run: |
+          aws cloudformation deploy \
+            --stack-name "EC2-$STUDENT" \
+            --template-file templates/ec2.yml \
+            --parameter-overrides StudentName="$STUDENT" SubnetId="$SUBNET_1" \
+            --tags Owner="$STUDENT" Project=ExamenFinal \
+            --no-fail-on-empty-changeset \
+          || { aws cloudformation describe-stack-events --stack-name "EC2-$STUDENT" --max-items 15 \
+                 --query 'StackEvents[].[ResourceStatus,LogicalResourceId,ResourceStatusReason]' --output table; exit 1; }
+
+      - name: Deploy ALB-ASG Stack
+        run: |
+          aws cloudformation deploy \
+            --stack-name "ALB-ASG-$STUDENT" \
+            --template-file templates/alb-asg.yml \
+            --parameter-overrides StudentName="$STUDENT" VpcId="$VPC_ID" Subnets="$SUBNETS" \
+            --tags Owner="$STUDENT" Project=ExamenFinal \
+            --no-fail-on-empty-changeset \
+          || { aws cloudformation describe-stack-events --stack-name "ALB-ASG-$STUDENT" --max-items 15 \
+                 --query 'StackEvents[].[ResourceStatus,LogicalResourceId,ResourceStatusReason]' --output table; exit 1; }
+
+      - name: Deploy Automation Stack
+        run: |
+          aws cloudformation deploy \
+            --stack-name "Automation-$STUDENT" \
+            --template-file templates/automation.yml \
+            --parameter-overrides StudentName="$STUDENT" \
+            --capabilities CAPABILITY_NAMED_IAM \
+            --tags Owner="$STUDENT" Project=ExamenFinal \
+            --no-fail-on-empty-changeset \
+          || { aws cloudformation describe-stack-events --stack-name "Automation-$STUDENT" --max-items 15 \
+                 --query 'StackEvents[].[ResourceStatus,LogicalResourceId,ResourceStatusReason]' --output table; exit 1; }
+
+      - name: Mostrar Outputs de todos los stacks
+        run: |
+          {
+            echo "## Outputs de CloudFormation - $STUDENT"
+            for s in S3 IAM SecurityGroups EC2 ALB-ASG Automation; do
+              echo "### $s-$STUDENT"
+              echo "| Output | Valor |"
+              echo "|---|---|"
+              aws cloudformation describe-stacks --stack-name "$s-$STUDENT" \
+                --query 'Stacks[0].Outputs[].[OutputKey,OutputValue]' --output text \
+                | awk -F'\t' '{print "| "$1" | "$2" |"}'
+            done
+          } | tee -a "$GITHUB_STEP_SUMMARY"
