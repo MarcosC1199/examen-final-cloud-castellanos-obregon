@@ -1,0 +1,261 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Stack 5 - Balanceo y Escalabilidad. Application Load Balancer, Target
+  Group, Launch Template (v1), Auto Scaling Group multi-AZ y Warm Pool.
+
+Parameters:
+  StudentName:
+    Type: String
+    Description: Nombre-Apellido del estudiante (ej. Wilder-Andres)
+    AllowedPattern: '^[A-Za-z0-9-]+$'
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  Subnets:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Minimo 2 subredes publicas en zonas de disponibilidad distintas
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    AllowedValues: [t2.micro, t3.micro, t3.small]
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+  MinSize:
+    Type: Number
+    Default: 2
+  MaxSize:
+    Type: Number
+    Default: 4
+  DesiredCapacity:
+    Type: Number
+    Default: 2
+
+Resources:
+  # ---------------------------------------------------------------
+  # LAUNCH TEMPLATE - Version 1
+  # ---------------------------------------------------------------
+  LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub 'LT-${StudentName}'
+      VersionDescription: v1 - Version inicial
+      LaunchTemplateData:
+        ImageId: !Ref LatestAmiId
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile:
+          Name:
+            Fn::ImportValue: !Sub '${StudentName}-IAM-InstanceProfileName'
+        SecurityGroupIds:
+          - Fn::ImportValue: !Sub '${StudentName}-SG-WebASGId'
+        MetadataOptions:
+          HttpTokens: required
+          HttpEndpoint: enabled
+        UserData:
+          Fn::Base64: !Sub
+            - |
+              #!/bin/bash
+              # El script de despliegue se guarda como "per-boot": se ejecuta en
+              # CADA arranque. Esto es necesario por el Warm Pool, porque las
+              # instancias se detienen y vuelven a encender al pasar a servicio.
+              cat > /usr/local/bin/deploy-app.sh <<'SCRIPT'
+              #!/bin/bash
+              BUCKET="${BucketName}"
+              REGION="${AWS::Region}"
+              STUDENT="${StudentName}"
+              LT_VERSION="1"
+              COLOR="#1f6feb"
+
+              timedatectl set-timezone America/Bogota || true
+              TS=$(date +%Y%m%d-%H%M%S)
+              DEPLOY_LOG=/var/log/deploy-asg-$TS.log
+              DEBUG_LOG=/var/log/debug-asg-$TS.log
+              RESULT="FALLIDO"
+              exec > >(tee -a "$DEBUG_LOG") 2>&1
+              set -x
+              log()   { echo "[$(date '+%Y-%m-%d %H:%M:%S %Z')] $*" | tee -a "$DEPLOY_LOG"; }
+              fail()  { log "ERROR: $*"; exit 1; }
+              retry() { local n=0; until "$@"; do n=$((n+1)); [ "$n" -ge 5 ] && return 1; sleep 10; done; }
+
+              TOKEN=$(curl -s -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 21600")
+              md() { curl -s -H "X-aws-ec2-metadata-token: $TOKEN" "http://169.254.169.254/latest/meta-data/$1"; }
+              INSTANCE_ID=$(md instance-id)
+              AZ=$(md placement/availability-zone)
+              PRIVATE_IP=$(md local-ipv4)
+              PUBLIC_IP=$(md public-ipv4)
+
+              upload_logs() {
+                log "Resultado del despliegue: $RESULT"
+                aws s3 cp "$DEPLOY_LOG" "s3://$BUCKET/logs/deploy/asg-v$LT_VERSION-$INSTANCE_ID-$TS.log" --region "$REGION"
+                aws s3 cp "$DEBUG_LOG"  "s3://$BUCKET/logs/debug/asg-v$LT_VERSION-$INSTANCE_ID-$TS.log"  --region "$REGION"
+              }
+              trap upload_logs EXIT
+
+              log "========== INICIO DEL DESPLIEGUE (ASG - LT v$LT_VERSION) =========="
+              log "Estudiante   : $STUDENT"
+              log "Instance ID  : $INSTANCE_ID"
+              log "Zona (AZ)    : $AZ"
+              log "IP privada   : $PRIVATE_IP"
+              log "IP publica   : $PUBLIC_IP"
+
+              rpm -q httpd unzip || retry dnf install -y httpd unzip || fail "No se pudo instalar httpd/unzip"
+              systemctl enable --now httpd
+
+              retry aws s3 cp "s3://$BUCKET/app/app.zip" /tmp/app.zip --region "$REGION" || fail "No se pudo descargar app.zip"
+              rm -rf /var/www/html/*
+              unzip -o /tmp/app.zip -d /var/www/html || fail "No se pudo descomprimir app.zip"
+              DEPLOY_DATE=$(date '+%Y-%m-%d %H:%M:%S %Z')
+              sed -i -e "s|__STUDENT__|$STUDENT|g" -e "s|__INSTANCE_ID__|$INSTANCE_ID|g" \
+                     -e "s|__AZ__|$AZ|g" -e "s|__ORIGEN__|Auto Scaling Group detras del ALB|g" \
+                     -e "s|__VERSION__|v$LT_VERSION|g" -e "s|__COLOR__|$COLOR|g" \
+                     -e "s|__FECHA__|$DEPLOY_DATE|g" /var/www/html/index.html
+
+              cat > /var/www/html/status.html <<EOF
+              <!DOCTYPE html>
+              <html lang="es"><head><meta charset="utf-8"><title>Status - $INSTANCE_ID</title>
+              <style>body{font-family:Arial,sans-serif;margin:40px;background:#f5f5f5}table{border-collapse:collapse;background:#fff}
+              td,th{border:1px solid #ccc;padding:8px 14px;text-align:left}th{background:$COLOR;color:#fff}</style></head>
+              <body><h1>Estado del despliegue - Instancia del ASG</h1>
+              <table>
+              <tr><th>Campo</th><th>Valor</th></tr>
+              <tr><td>Estudiante</td><td>$STUDENT</td></tr>
+              <tr><td>Version del Launch Template</td><td>v$LT_VERSION</td></tr>
+              <tr><td>Instance ID</td><td>$INSTANCE_ID</td></tr>
+              <tr><td>Zona de disponibilidad</td><td>$AZ</td></tr>
+              <tr><td>IP privada</td><td>$PRIVATE_IP</td></tr>
+              <tr><td>IP publica</td><td>$PUBLIC_IP</td></tr>
+              <tr><td>Fecha de despliegue</td><td>$DEPLOY_DATE</td></tr>
+              </table></body></html>
+              EOF
+
+              chown -R apache:apache /var/www/html
+              systemctl restart httpd
+              RESULT="EXITOSO"
+              log "========== FIN DEL DESPLIEGUE =========="
+              SCRIPT
+              chmod +x /usr/local/bin/deploy-app.sh
+              mkdir -p /var/lib/cloud/scripts/per-boot
+              ln -sf /usr/local/bin/deploy-app.sh /var/lib/cloud/scripts/per-boot/deploy-app.sh
+              /usr/local/bin/deploy-app.sh
+            - BucketName:
+                Fn::ImportValue: !Sub '${StudentName}-S3-BucketName'
+
+  # ---------------------------------------------------------------
+  # TARGET GROUP - Health check sobre /index.html
+  # ---------------------------------------------------------------
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub 'TG-${StudentName}'
+      VpcId: !Ref VpcId
+      Protocol: HTTP
+      Port: 80
+      TargetType: instance
+      HealthCheckProtocol: HTTP
+      HealthCheckPath: /index.html
+      HealthCheckIntervalSeconds: 15
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher:
+        HttpCode: '200'
+      TargetGroupAttributes:
+        - Key: deregistration_delay.timeout_seconds
+          Value: '30'
+      Tags:
+        - Key: Name
+          Value: !Sub 'TG-${StudentName}'
+
+  # ---------------------------------------------------------------
+  # APPLICATION LOAD BALANCER (publico, en 2+ AZ)
+  # ---------------------------------------------------------------
+  ApplicationLoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub 'ALB-${StudentName}'
+      Type: application
+      Scheme: internet-facing
+      IpAddressType: ipv4
+      Subnets: !Ref Subnets
+      SecurityGroups:
+        - Fn::ImportValue: !Sub '${StudentName}-SG-ALBId'
+      Tags:
+        - Key: Name
+          Value: !Sub 'ALB-${StudentName}'
+
+  HTTPListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref ApplicationLoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TargetGroup
+
+  # ---------------------------------------------------------------
+  # AUTO SCALING GROUP
+  # ---------------------------------------------------------------
+  AutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    DependsOn: HTTPListener
+    Properties:
+      AutoScalingGroupName: !Sub 'ASG-${StudentName}'
+      LaunchTemplate:
+        LaunchTemplateId: !Ref LaunchTemplate
+        Version: !GetAtt LaunchTemplate.LatestVersionNumber
+      MinSize: !Ref MinSize
+      MaxSize: !Ref MaxSize
+      DesiredCapacity: !Ref DesiredCapacity
+      VPCZoneIdentifier: !Ref Subnets
+      TargetGroupARNs:
+        - !Ref TargetGroup
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 300
+      MetricsCollection:
+        - Granularity: 1Minute
+      Tags:
+        - Key: Name
+          Value: !Sub 'ASG-Instance-${StudentName}'
+          PropagateAtLaunch: true
+        - Key: Owner
+          Value: !Ref StudentName
+          PropagateAtLaunch: true
+
+  # ---------------------------------------------------------------
+  # WARM POOL - instancias pre-inicializadas y detenidas (Stopped)
+  # ---------------------------------------------------------------
+  WarmPool:
+    Type: AWS::AutoScaling::WarmPool
+    Properties:
+      AutoScalingGroupName: !Ref AutoScalingGroup
+      MinSize: 1
+      PoolState: Stopped
+      InstanceReusePolicy:
+        ReuseOnScaleIn: true
+
+Outputs:
+  ALBDNSName:
+    Description: DNS publico del Application Load Balancer
+    Value: !GetAtt ApplicationLoadBalancer.DNSName
+  ALBURL:
+    Description: URL de la aplicacion balanceada
+    Value: !Sub 'http://${ApplicationLoadBalancer.DNSName}'
+  TargetGroupArn:
+    Description: ARN del Target Group
+    Value: !Ref TargetGroup
+  AutoScalingGroupName:
+    Description: Nombre del Auto Scaling Group
+    Value: !Ref AutoScalingGroup
+    Export:
+      Name: !Sub '${StudentName}-ASG-Name'
+  LaunchTemplateId:
+    Description: ID del Launch Template
+    Value: !Ref LaunchTemplate
+    Export:
+      Name: !Sub '${StudentName}-LT-Id'
+  LaunchTemplateVersion:
+    Description: Version del Launch Template usada al crear el ASG
+    Value: !GetAtt LaunchTemplate.LatestVersionNumber
+  WarmPoolState:
+    Description: Estado de las instancias en el Warm Pool
+    Value: Stopped
