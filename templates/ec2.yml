@@ -1,0 +1,181 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Stack 4 - EC2 Estatica. Instancia Amazon Linux 2023 con Elastic IP que
+  descarga la app (.zip) desde S3, la publica con Apache y sube los logs
+  del despliegue a logs/deploy/ y logs/debug/.
+
+Parameters:
+  StudentName:
+    Type: String
+    Description: Nombre-Apellido del estudiante (ej. Wilder-Andres)
+    AllowedPattern: '^[A-Za-z0-9-]+$'
+  SubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: Subred publica donde se lanza la instancia
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    AllowedValues: [t2.micro, t3.micro, t3.small]
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: AMI mas reciente de Amazon Linux 2023 (resuelta desde SSM)
+
+Resources:
+  # ---------------------------------------------------------------
+  # Elastic IP: direccion publica estatica.
+  # Se crea ANTES que la instancia para poder inyectarla en el UserData.
+  # ---------------------------------------------------------------
+  ElasticIP:
+    Type: AWS::EC2::EIP
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: !Sub 'EIP-${StudentName}'
+
+  StaticInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref LatestAmiId
+      InstanceType: !Ref InstanceType
+      SubnetId: !Ref SubnetId
+      IamInstanceProfile:
+        Fn::ImportValue: !Sub '${StudentName}-IAM-InstanceProfileName'
+      SecurityGroupIds:
+        - Fn::ImportValue: !Sub '${StudentName}-SG-EC2Id'
+      Tags:
+        - Key: Name
+          Value: !Sub 'EC2-${StudentName}'
+        - Key: Owner
+          Value: !Ref StudentName
+      UserData:
+        Fn::Base64: !Sub
+          - |
+            #!/bin/bash
+            # ============ Variables inyectadas por CloudFormation ============
+            BUCKET="${BucketName}"
+            REGION="${AWS::Region}"
+            EIP="${EipAddress}"
+            STUDENT="${StudentName}"
+            STACK="${AWS::StackName}"
+
+            timedatectl set-timezone America/Bogota || true
+            TS=$(date +%Y%m%d-%H%M%S)
+            DEPLOY_LOG=/var/log/deploy-ec2-$TS.log
+            DEBUG_LOG=/var/log/debug-ec2-$TS.log
+            RESULT="FALLIDO"
+
+            # Todo lo que imprima el script (stdout/stderr) va al log de debug
+            exec > >(tee -a "$DEBUG_LOG") 2>&1
+            set -x
+
+            log()   { echo "[$(date '+%Y-%m-%d %H:%M:%S %Z')] $*" | tee -a "$DEPLOY_LOG"; }
+            fail()  { log "ERROR: $*"; exit 1; }
+            retry() { local n=0; until "$@"; do n=$((n+1)); [ "$n" -ge 5 ] && return 1; sleep 10; done; }
+
+            # ============ Metadatos de la instancia (IMDSv2) ============
+            TOKEN=$(curl -s -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 21600")
+            md() { curl -s -H "X-aws-ec2-metadata-token: $TOKEN" "http://169.254.169.254/latest/meta-data/$1"; }
+            INSTANCE_ID=$(md instance-id)
+            AZ=$(md placement/availability-zone)
+            PRIVATE_IP=$(md local-ipv4)
+
+            # Al salir (bien o mal) se suben ambos logs a S3
+            upload_logs() {
+              log "Resultado del despliegue: $RESULT"
+              aws s3 cp "$DEPLOY_LOG" "s3://$BUCKET/logs/deploy/ec2-static-$INSTANCE_ID-$TS.log" --region "$REGION"
+              aws s3 cp "$DEBUG_LOG"  "s3://$BUCKET/logs/debug/ec2-static-$INSTANCE_ID-$TS.log"  --region "$REGION"
+            }
+            trap upload_logs EXIT
+
+            # Esperar a que la Elastic IP quede asociada (max ~3 min)
+            for _ in $(seq 1 36); do
+              PUBLIC_IP=$(md public-ipv4)
+              [ "$PUBLIC_IP" = "$EIP" ] && break
+              sleep 5
+            done
+
+            log "================ INICIO DEL DESPLIEGUE ================"
+            log "Estudiante      : $STUDENT"
+            log "Stack           : $STACK"
+            log "Instance ID     : $INSTANCE_ID"
+            log "Zona (AZ)       : $AZ"
+            log "IP privada      : $PRIVATE_IP"
+            log "IP publica      : $PUBLIC_IP"
+            log "Elastic IP      : $EIP"
+            log "Bucket          : $BUCKET"
+
+            log "Instalando Apache (httpd) y unzip..."
+            retry dnf install -y httpd unzip || fail "No se pudo instalar httpd/unzip"
+            systemctl enable --now httpd
+
+            log "Descargando s3://$BUCKET/app/app.zip ..."
+            retry aws s3 cp "s3://$BUCKET/app/app.zip" /tmp/app.zip --region "$REGION" || fail "No se pudo descargar app.zip"
+
+            log "Descomprimiendo y publicando en /var/www/html ..."
+            rm -rf /var/www/html/*
+            unzip -o /tmp/app.zip -d /var/www/html || fail "No se pudo descomprimir app.zip"
+            DEPLOY_DATE=$(date '+%Y-%m-%d %H:%M:%S %Z')
+            sed -i -e "s|__STUDENT__|$STUDENT|g" -e "s|__INSTANCE_ID__|$INSTANCE_ID|g" \
+                   -e "s|__AZ__|$AZ|g" -e "s|__ORIGEN__|EC2 estatica con Elastic IP|g" \
+                   -e "s|__VERSION__|N/A|g" -e "s|__COLOR__|#7c3aed|g" \
+                   -e "s|__FECHA__|$DEPLOY_DATE|g" /var/www/html/index.html
+
+            log "Generando status.html ..."
+            cat > /var/www/html/status.html <<EOF
+            <!DOCTYPE html>
+            <html lang="es"><head><meta charset="utf-8"><title>Status - $INSTANCE_ID</title>
+            <style>body{font-family:Arial,sans-serif;margin:40px;background:#f5f5f5}table{border-collapse:collapse;background:#fff}
+            td,th{border:1px solid #ccc;padding:8px 14px;text-align:left}th{background:#7c3aed;color:#fff}</style></head>
+            <body><h1>Estado del despliegue - EC2 estatica</h1>
+            <table>
+            <tr><th>Campo</th><th>Valor</th></tr>
+            <tr><td>Estudiante</td><td>$STUDENT</td></tr>
+            <tr><td>Stack</td><td>$STACK</td></tr>
+            <tr><td>Instance ID</td><td>$INSTANCE_ID</td></tr>
+            <tr><td>Zona de disponibilidad</td><td>$AZ</td></tr>
+            <tr><td>IP privada</td><td>$PRIVATE_IP</td></tr>
+            <tr><td>IP publica</td><td>$PUBLIC_IP</td></tr>
+            <tr><td>Elastic IP</td><td>$EIP</td></tr>
+            <tr><td>Origen del codigo</td><td>s3://$BUCKET/app/app.zip</td></tr>
+            <tr><td>Fecha de despliegue</td><td>$DEPLOY_DATE</td></tr>
+            <tr><td>Log de despliegue</td><td>s3://$BUCKET/logs/deploy/ec2-static-$INSTANCE_ID-$TS.log</td></tr>
+            <tr><td>Log de debug</td><td>s3://$BUCKET/logs/debug/ec2-static-$INSTANCE_ID-$TS.log</td></tr>
+            </table></body></html>
+            EOF
+
+            chown -R apache:apache /var/www/html
+            systemctl restart httpd
+            log "Sitio publicado en http://$EIP  (estado en http://$EIP/status.html)"
+            RESULT="EXITOSO"
+            log "================ FIN DEL DESPLIEGUE ================"
+          - BucketName:
+              Fn::ImportValue: !Sub '${StudentName}-S3-BucketName'
+            EipAddress: !Ref ElasticIP
+
+  # Asociacion de la Elastic IP con la instancia
+  EIPAssociation:
+    Type: AWS::EC2::EIPAssociation
+    Properties:
+      AllocationId: !GetAtt ElasticIP.AllocationId
+      InstanceId: !Ref StaticInstance
+
+Outputs:
+  InstanceId:
+    Description: ID de la instancia EC2 estatica
+    Value: !Ref StaticInstance
+    Export:
+      Name: !Sub '${StudentName}-EC2-InstanceId'
+  ElasticIP:
+    Description: Elastic IP (IP publica estatica)
+    Value: !Ref ElasticIP
+  WebsiteURL:
+    Description: URL del sitio web
+    Value: !Sub 'http://${ElasticIP}'
+  StatusURL:
+    Description: URL de la pagina de estado
+    Value: !Sub 'http://${ElasticIP}/status.html'
+  PrivateIP:
+    Description: IP privada de la instancia
+    Value: !GetAtt StaticInstance.PrivateIp

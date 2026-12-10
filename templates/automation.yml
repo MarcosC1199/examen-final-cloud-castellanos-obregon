@@ -1,0 +1,347 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Stack 6 - Automatizacion y Escalabilidad Programada. Dos acciones
+  programadas de incremento, dos de reduccion, Launch Template version 2
+  y actualizacion del ASG para usar la nueva version (con Instance Refresh).
+
+Parameters:
+  StudentName:
+    Type: String
+    Description: Nombre-Apellido del estudiante (ej. Wilder-Andres)
+    AllowedPattern: '^[A-Za-z0-9-]+$'
+  TimeZone:
+    Type: String
+    Default: America/Bogota
+    Description: Zona horaria de las acciones programadas
+  ScaleOut1Cron:
+    Type: String
+    Default: '0 8 * * *'
+    Description: Incremento 1 (08:00) -> 3 instancias
+  ScaleOut2Cron:
+    Type: String
+    Default: '0 12 * * *'
+    Description: Incremento 2 (12:00) -> 4 instancias
+  ScaleIn1Cron:
+    Type: String
+    Default: '0 18 * * *'
+    Description: Reduccion 1 (18:00) -> 2 instancias
+  ScaleIn2Cron:
+    Type: String
+    Default: '0 22 * * *'
+    Description: Reduccion 2 (22:00) -> 1 instancia
+
+Resources:
+  # ===============================================================
+  # ACCIONES PROGRAMADAS (Scheduled Actions)
+  # ===============================================================
+  ScaleOutMorning:
+    Type: AWS::AutoScaling::ScheduledAction
+    Properties:
+      AutoScalingGroupName:
+        Fn::ImportValue: !Sub '${StudentName}-ASG-Name'
+      MinSize: 2
+      MaxSize: 4
+      DesiredCapacity: 3
+      Recurrence: !Ref ScaleOut1Cron
+      TimeZone: !Ref TimeZone
+
+  ScaleOutNoon:
+    Type: AWS::AutoScaling::ScheduledAction
+    Properties:
+      AutoScalingGroupName:
+        Fn::ImportValue: !Sub '${StudentName}-ASG-Name'
+      MinSize: 2
+      MaxSize: 4
+      DesiredCapacity: 4
+      Recurrence: !Ref ScaleOut2Cron
+      TimeZone: !Ref TimeZone
+
+  ScaleInEvening:
+    Type: AWS::AutoScaling::ScheduledAction
+    Properties:
+      AutoScalingGroupName:
+        Fn::ImportValue: !Sub '${StudentName}-ASG-Name'
+      MinSize: 2
+      MaxSize: 4
+      DesiredCapacity: 2
+      Recurrence: !Ref ScaleIn1Cron
+      TimeZone: !Ref TimeZone
+
+  ScaleInNight:
+    Type: AWS::AutoScaling::ScheduledAction
+    Properties:
+      AutoScalingGroupName:
+        Fn::ImportValue: !Sub '${StudentName}-ASG-Name'
+      MinSize: 1
+      MaxSize: 4
+      DesiredCapacity: 1
+      Recurrence: !Ref ScaleIn2Cron
+      TimeZone: !Ref TimeZone
+
+  # ===============================================================
+  # LAUNCH TEMPLATE VERSION 2
+  # CloudFormation no permite agregar una version a un Launch Template
+  # que pertenece a otro stack, por eso se usa un Custom Resource
+  # (Lambda) que:
+  #   1. Crea la version 2 a partir de la version 1 (cambia el UserData)
+  #   2. La marca como version por defecto
+  #   3. Actualiza el ASG para usar la version 2
+  #   4. Inicia un Instance Refresh para reemplazar las instancias
+  # ===============================================================
+  LTVersionFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/Fn-LTv2-${StudentName}'
+      RetentionInDays: 7
+
+  LTVersionFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'Role-Lambda-LTv2-${StudentName}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: LaunchTemplateVersionAndASG
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: Logs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt LTVersionFunctionLogGroup.Arn
+              - Sid: LaunchTemplate
+                Effect: Allow
+                Action:
+                  - ec2:DescribeLaunchTemplates
+                  - ec2:DescribeLaunchTemplateVersions
+                  - ec2:CreateLaunchTemplateVersion
+                  - ec2:ModifyLaunchTemplate
+                  - ec2:RunInstances
+                  - ec2:CreateTags
+                  - ec2:DescribeImages
+                  - ec2:DescribeInstances
+                  - ec2:DescribeSubnets
+                  - ec2:DescribeSecurityGroups
+                Resource: '*'
+              - Sid: AutoScaling
+                Effect: Allow
+                Action:
+                  - autoscaling:UpdateAutoScalingGroup
+                  - autoscaling:StartInstanceRefresh
+                  - autoscaling:DescribeAutoScalingGroups
+                  - autoscaling:DescribeInstanceRefreshes
+                Resource: '*'
+              - Sid: PasarRolEC2
+                Effect: Allow
+                Action: iam:PassRole
+                Resource:
+                  Fn::ImportValue: !Sub '${StudentName}-IAM-RoleArn'
+
+  LTVersionFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: LTVersionFunctionLogGroup
+    Properties:
+      FunctionName: !Sub 'Fn-LTv2-${StudentName}'
+      Description: Crea una nueva version del Launch Template y actualiza el ASG
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 120
+      Role: !GetAtt LTVersionFunctionRole.Arn
+      Code:
+        ZipFile: |
+          import json, traceback, urllib.request
+          import boto3
+
+          ec2 = boto3.client("ec2")
+          asg = boto3.client("autoscaling")
+
+          def send(event, context, status, data, physical_id, reason=""):
+              body = json.dumps({
+                  "Status": status,
+                  "Reason": reason or ("Ver CloudWatch Logs: " + context.log_stream_name),
+                  "PhysicalResourceId": physical_id,
+                  "StackId": event["StackId"],
+                  "RequestId": event["RequestId"],
+                  "LogicalResourceId": event["LogicalResourceId"],
+                  "Data": data,
+              }).encode()
+              req = urllib.request.Request(event["ResponseURL"], data=body, method="PUT",
+                                           headers={"Content-Type": "", "Content-Length": str(len(body))})
+              urllib.request.urlopen(req, timeout=30)
+
+          def handler(event, context):
+              print(json.dumps({k: v for k, v in event.items() if k != "ResponseURL"}))
+              props = event["ResourceProperties"]
+              physical_id = event.get("PhysicalResourceId", "lt-version-" + event["RequestId"])
+              try:
+                  if event["RequestType"] == "Delete":
+                      # La version se elimina junto con el Launch Template (stack ALB-ASG)
+                      send(event, context, "SUCCESS", {}, physical_id)
+                      return
+                  lt_id = props["LaunchTemplateId"]
+                  asg_name = props["AutoScalingGroupName"]
+                  lt = ec2.describe_launch_templates(LaunchTemplateIds=[lt_id])["LaunchTemplates"][0]
+                  source = str(lt["LatestVersionNumber"])
+                  new = ec2.create_launch_template_version(
+                      LaunchTemplateId=lt_id,
+                      SourceVersion=source,
+                      VersionDescription=props.get("VersionDescription", "v2"),
+                      LaunchTemplateData={"UserData": props["UserData"]},
+                  )
+                  version = str(new["LaunchTemplateVersion"]["VersionNumber"])
+                  print("Nueva version creada:", version, "desde", source)
+                  ec2.modify_launch_template(LaunchTemplateId=lt_id, DefaultVersion=version)
+                  asg.update_auto_scaling_group(
+                      AutoScalingGroupName=asg_name,
+                      LaunchTemplate={"LaunchTemplateId": lt_id, "Version": version},
+                  )
+                  print("ASG actualizado a la version", version)
+                  try:
+                      r = asg.start_instance_refresh(
+                          AutoScalingGroupName=asg_name,
+                          Strategy="Rolling",
+                          Preferences={"MinHealthyPercentage": 50, "InstanceWarmup": 120},
+                      )
+                      refresh = r["InstanceRefreshId"]
+                  except Exception as e:
+                      print("No se pudo iniciar el Instance Refresh:", e)
+                      refresh = "no-iniciado"
+                  send(event, context, "SUCCESS",
+                       {"VersionNumber": version, "SourceVersion": source, "InstanceRefreshId": refresh},
+                       lt_id + ":" + version)
+              except Exception as e:
+                  traceback.print_exc()
+                  send(event, context, "FAILED", {}, physical_id, str(e)[:250])
+
+  LaunchTemplateVersion2:
+    Type: Custom::LaunchTemplateVersion
+    Properties:
+      ServiceToken: !GetAtt LTVersionFunction.Arn
+      LaunchTemplateId:
+        Fn::ImportValue: !Sub '${StudentName}-LT-Id'
+      AutoScalingGroupName:
+        Fn::ImportValue: !Sub '${StudentName}-ASG-Name'
+      VersionDescription: v2 - Nueva version (tema verde, LT_VERSION=2)
+      # ---- UserData de la VERSION 2 del Launch Template ----
+      UserData:
+        Fn::Base64: !Sub
+          - |
+            #!/bin/bash
+            # El script de despliegue se guarda como "per-boot": se ejecuta en
+            # CADA arranque. Esto es necesario por el Warm Pool, porque las
+            # instancias se detienen y vuelven a encender al pasar a servicio.
+            cat > /usr/local/bin/deploy-app.sh <<'SCRIPT'
+            #!/bin/bash
+            BUCKET="${BucketName}"
+            REGION="${AWS::Region}"
+            STUDENT="${StudentName}"
+            LT_VERSION="2"
+            COLOR="#2da44e"
+
+            timedatectl set-timezone America/Bogota || true
+            TS=$(date +%Y%m%d-%H%M%S)
+            DEPLOY_LOG=/var/log/deploy-asg-$TS.log
+            DEBUG_LOG=/var/log/debug-asg-$TS.log
+            RESULT="FALLIDO"
+            exec > >(tee -a "$DEBUG_LOG") 2>&1
+            set -x
+            log()   { echo "[$(date '+%Y-%m-%d %H:%M:%S %Z')] $*" | tee -a "$DEPLOY_LOG"; }
+            fail()  { log "ERROR: $*"; exit 1; }
+            retry() { local n=0; until "$@"; do n=$((n+1)); [ "$n" -ge 5 ] && return 1; sleep 10; done; }
+
+            TOKEN=$(curl -s -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 21600")
+            md() { curl -s -H "X-aws-ec2-metadata-token: $TOKEN" "http://169.254.169.254/latest/meta-data/$1"; }
+            INSTANCE_ID=$(md instance-id)
+            AZ=$(md placement/availability-zone)
+            PRIVATE_IP=$(md local-ipv4)
+            PUBLIC_IP=$(md public-ipv4)
+
+            upload_logs() {
+              log "Resultado del despliegue: $RESULT"
+              aws s3 cp "$DEPLOY_LOG" "s3://$BUCKET/logs/deploy/asg-v$LT_VERSION-$INSTANCE_ID-$TS.log" --region "$REGION"
+              aws s3 cp "$DEBUG_LOG"  "s3://$BUCKET/logs/debug/asg-v$LT_VERSION-$INSTANCE_ID-$TS.log"  --region "$REGION"
+            }
+            trap upload_logs EXIT
+
+            log "========== INICIO DEL DESPLIEGUE (ASG - LT v$LT_VERSION) =========="
+            log "Estudiante   : $STUDENT"
+            log "Instance ID  : $INSTANCE_ID"
+            log "Zona (AZ)    : $AZ"
+            log "IP privada   : $PRIVATE_IP"
+            log "IP publica   : $PUBLIC_IP"
+
+            rpm -q httpd unzip || retry dnf install -y httpd unzip || fail "No se pudo instalar httpd/unzip"
+            systemctl enable --now httpd
+
+            retry aws s3 cp "s3://$BUCKET/app/app.zip" /tmp/app.zip --region "$REGION" || fail "No se pudo descargar app.zip"
+            rm -rf /var/www/html/*
+            unzip -o /tmp/app.zip -d /var/www/html || fail "No se pudo descomprimir app.zip"
+            DEPLOY_DATE=$(date '+%Y-%m-%d %H:%M:%S %Z')
+            sed -i -e "s|__STUDENT__|$STUDENT|g" -e "s|__INSTANCE_ID__|$INSTANCE_ID|g" \
+                   -e "s|__AZ__|$AZ|g" -e "s|__ORIGEN__|Auto Scaling Group detras del ALB|g" \
+                   -e "s|__VERSION__|v$LT_VERSION|g" -e "s|__COLOR__|$COLOR|g" \
+                   -e "s|__FECHA__|$DEPLOY_DATE|g" /var/www/html/index.html
+
+            cat > /var/www/html/status.html <<EOF
+            <!DOCTYPE html>
+            <html lang="es"><head><meta charset="utf-8"><title>Status - $INSTANCE_ID</title>
+            <style>body{font-family:Arial,sans-serif;margin:40px;background:#f5f5f5}table{border-collapse:collapse;background:#fff}
+            td,th{border:1px solid #ccc;padding:8px 14px;text-align:left}th{background:$COLOR;color:#fff}</style></head>
+            <body><h1>Estado del despliegue - Instancia del ASG</h1>
+            <table>
+            <tr><th>Campo</th><th>Valor</th></tr>
+            <tr><td>Estudiante</td><td>$STUDENT</td></tr>
+            <tr><td>Version del Launch Template</td><td>v$LT_VERSION</td></tr>
+            <tr><td>Instance ID</td><td>$INSTANCE_ID</td></tr>
+            <tr><td>Zona de disponibilidad</td><td>$AZ</td></tr>
+            <tr><td>IP privada</td><td>$PRIVATE_IP</td></tr>
+            <tr><td>IP publica</td><td>$PUBLIC_IP</td></tr>
+            <tr><td>Fecha de despliegue</td><td>$DEPLOY_DATE</td></tr>
+            </table></body></html>
+            EOF
+
+            chown -R apache:apache /var/www/html
+            systemctl restart httpd
+            RESULT="EXITOSO"
+            log "========== FIN DEL DESPLIEGUE =========="
+            SCRIPT
+            chmod +x /usr/local/bin/deploy-app.sh
+            mkdir -p /var/lib/cloud/scripts/per-boot
+            ln -sf /usr/local/bin/deploy-app.sh /var/lib/cloud/scripts/per-boot/deploy-app.sh
+            /usr/local/bin/deploy-app.sh
+          - BucketName:
+              Fn::ImportValue: !Sub '${StudentName}-S3-BucketName'
+
+Outputs:
+  LaunchTemplateVersionRef:
+    Description: Launch Template y version aplicada al ASG (formato lt-id:version)
+    Value: !Ref LaunchTemplateVersion2
+  LaunchTemplateNewVersion:
+    Description: Numero de la nueva version del Launch Template (usada por el ASG)
+    Value: !GetAtt LaunchTemplateVersion2.VersionNumber
+  LaunchTemplateSourceVersion:
+    Description: Version desde la que se creo la nueva version
+    Value: !GetAtt LaunchTemplateVersion2.SourceVersion
+  InstanceRefreshId:
+    Description: ID del Instance Refresh que reemplaza las instancias con la nueva version
+    Value: !GetAtt LaunchTemplateVersion2.InstanceRefreshId
+  ScaleOutMorningAction:
+    Description: Accion programada de incremento 1 (3 instancias)
+    Value: !Ref ScaleOutMorning
+  ScaleOutNoonAction:
+    Description: Accion programada de incremento 2 (4 instancias)
+    Value: !Ref ScaleOutNoon
+  ScaleInEveningAction:
+    Description: Accion programada de reduccion 1 (2 instancias)
+    Value: !Ref ScaleInEvening
+  ScaleInNightAction:
+    Description: Accion programada de reduccion 2 (1 instancia)
+    Value: !Ref ScaleInNight
