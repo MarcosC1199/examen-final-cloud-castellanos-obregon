@@ -1,0 +1,95 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Stack 2 - IAM Security. Politica de minimo privilegio, rol IAM e
+  Instance Profile para que las EC2 descarguen la app y suban logs a S3.
+
+Parameters:
+  StudentName:
+    Type: String
+    Description: Nombre-Apellido del estudiante (ej. Wilder-Andres)
+    AllowedPattern: '^[A-Za-z0-9-]+$'
+
+Resources:
+  # ---------------------------------------------------------------
+  # Politica personalizada (minimo privilegio)
+  #   s3:GetObject -> solo sobre app/*   (descargar el .zip)
+  #   s3:PutObject -> solo sobre logs/*  (subir logs de deploy y debug)
+  # ---------------------------------------------------------------
+  S3AccessPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub 'Policy-S3-${StudentName}'
+      Description: Permite descargar la app desde app/ y subir logs a logs/
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DescargarAplicacion
+            Effect: Allow
+            Action:
+              - s3:GetObject
+            Resource: !Sub
+              - '${BucketArn}/app/*'
+              - BucketArn:
+                  Fn::ImportValue: !Sub '${StudentName}-S3-BucketArn'
+          - Sid: SubirLogs
+            Effect: Allow
+            Action:
+              - s3:PutObject
+            Resource: !Sub
+              - '${BucketArn}/logs/*'
+              - BucketArn:
+                  Fn::ImportValue: !Sub '${StudentName}-S3-BucketArn'
+
+  # Rol que asumen las instancias EC2
+  EC2Role:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'Role-EC2-${StudentName}'
+      Description: Rol para las instancias EC2 del examen final
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Ref S3AccessPolicy
+      Tags:
+        - Key: Owner
+          Value: !Ref StudentName
+
+  # Instance Profile: "contenedor" que permite asociar el rol a la EC2
+  EC2InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: !Sub 'Profile-EC2-${StudentName}'
+      Roles:
+        - !Ref EC2Role
+
+Outputs:
+  PolicyArn:
+    Description: ARN de la politica IAM personalizada
+    Value: !Ref S3AccessPolicy
+    Export:
+      Name: !Sub '${StudentName}-IAM-PolicyArn'
+  RoleName:
+    Description: Nombre del rol IAM
+    Value: !Ref EC2Role
+    Export:
+      Name: !Sub '${StudentName}-IAM-RoleName'
+  RoleArn:
+    Description: ARN del rol IAM
+    Value: !GetAtt EC2Role.Arn
+    Export:
+      Name: !Sub '${StudentName}-IAM-RoleArn'
+  InstanceProfileName:
+    Description: Nombre del Instance Profile
+    Value: !Ref EC2InstanceProfile
+    Export:
+      Name: !Sub '${StudentName}-IAM-InstanceProfileName'
+  InstanceProfileArn:
+    Description: ARN del Instance Profile
+    Value: !GetAtt EC2InstanceProfile.Arn
+    Export:
+      Name: !Sub '${StudentName}-IAM-InstanceProfileArn'
