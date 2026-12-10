@@ -1,0 +1,101 @@
+name: Destroy - Infraestructura AWS
+
+# Solo manual, y exige escribir DESTRUIR para confirmar
+on:
+  workflow_dispatch:
+    inputs:
+      confirmacion:
+        description: 'Escriba DESTRUIR para eliminar toda la infraestructura'
+        required: true
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aws-infraestructura
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-1
+  # >>> Debe ser EXACTAMENTE el mismo valor usado en deploy.yml <<<
+  STUDENT: Castellanos-Obregon
+
+jobs:
+  destroy:
+    name: Destroy
+    if: github.ref == 'refs/heads/main' && github.event.inputs.confirmacion == 'DESTRUIR'
+    runs-on: ubuntu-latest
+    environment: production
+
+    steps:
+      - name: Configurar credenciales de AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Preparar funcion de eliminacion
+        run: |
+          cat > /tmp/delete-stack.sh <<'EOF'
+          #!/bin/bash
+          # Uso: delete-stack.sh <nombre-del-stack>
+          STACK="$1"
+          if ! aws cloudformation describe-stacks --stack-name "$STACK" > /dev/null 2>&1; then
+            echo "El stack $STACK no existe. Se omite."
+            exit 0
+          fi
+          for intento in 1 2 3; do
+            echo "Eliminando $STACK (intento $intento)..."
+            aws cloudformation delete-stack --stack-name "$STACK"
+            if aws cloudformation wait stack-delete-complete --stack-name "$STACK"; then
+              echo "Stack $STACK eliminado."
+              exit 0
+            fi
+            aws cloudformation describe-stack-events --stack-name "$STACK" --max-items 10 \
+              --query 'StackEvents[].[ResourceStatus,LogicalResourceId,ResourceStatusReason]' --output table || true
+            echo "Reintentando en 60 s (p. ej. interfaces de red del ALB aun liberandose)..."
+            sleep 60
+          done
+          echo "::error::No se pudo eliminar $STACK"
+          exit 1
+          EOF
+          chmod +x /tmp/delete-stack.sh
+
+      # Orden inverso al despliegue (por las dependencias de Exports/ImportValue)
+      - name: Destroy Automation Stack
+        run: /tmp/delete-stack.sh "Automation-$STUDENT"
+
+      - name: Destroy ALB-ASG Stack
+        run: /tmp/delete-stack.sh "ALB-ASG-$STUDENT"
+
+      - name: Destroy EC2 Stack
+        run: /tmp/delete-stack.sh "EC2-$STUDENT"
+
+      - name: Destroy Security Stack
+        run: /tmp/delete-stack.sh "SecurityGroups-$STUDENT"
+
+      - name: Destroy IAM Stack
+        run: /tmp/delete-stack.sh "IAM-$STUDENT"
+
+      - name: Vaciar bucket S3
+        run: |
+          BUCKET=$(aws cloudformation describe-stacks --stack-name "S3-$STUDENT" \
+                   --query "Stacks[0].Outputs[?OutputKey=='BucketName'].OutputValue" --output text 2>/dev/null || true)
+          if [ -n "$BUCKET" ] && [ "$BUCKET" != "None" ]; then
+            echo "Vaciando s3://$BUCKET ..."
+            aws s3 rm "s3://$BUCKET" --recursive
+          else
+            echo "No se encontro el bucket. Se omite."
+          fi
+
+      - name: Destroy S3 Stack
+        run: /tmp/delete-stack.sh "S3-$STUDENT"
+
+      - name: Resumen
+        run: |
+          echo "## Infraestructura de $STUDENT eliminada" >> "$GITHUB_STEP_SUMMARY"
+          aws cloudformation list-stacks --stack-status-filter DELETE_COMPLETE \
+            --query "StackSummaries[?contains(StackName, '$STUDENT')].[StackName,DeletionTime]" --output table
