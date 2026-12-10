@@ -1,0 +1,91 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Stack 1 - S3 Storage. Bucket privado para alojar la aplicacion web (app/)
+  y los logs del despliegue (logs/deploy/ y logs/debug/).
+
+Parameters:
+  StudentName:
+    Type: String
+    Description: Nombre-Apellido del estudiante (ej. Wilder-Andres). Se usa en tags y exports.
+    AllowedPattern: '^[A-Za-z0-9-]+$'
+  StudentNameLower:
+    Type: String
+    Description: El mismo nombre en minusculas (S3 no admite mayusculas en el nombre del bucket).
+    AllowedPattern: '^[a-z0-9-]+$'
+
+Resources:
+  # ---------------------------------------------------------------
+  # Bucket privado: sin acceso publico, cifrado y dueño unico de objetos
+  # ---------------------------------------------------------------
+  AppBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      # El AccountId garantiza que el nombre sea unico a nivel global
+      BucketName: !Sub 'bucket-${StudentNameLower}-${AWS::AccountId}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpirarLogsDebug
+            Status: Enabled
+            Prefix: logs/debug/
+            ExpirationInDays: 30
+      Tags:
+        - Key: Name
+          Value: !Sub 'S3-${StudentName}'
+        - Key: Owner
+          Value: !Ref StudentName
+        - Key: Project
+          Value: ExamenFinal-CloudComputing
+
+  # Politica del bucket: niega cualquier acceso que no use HTTPS
+  AppBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref AppBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenegarTransporteInseguro
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt AppBucket.Arn
+              - !Sub '${AppBucket.Arn}/*'
+            Condition:
+              Bool:
+                'aws:SecureTransport': 'false'
+
+Outputs:
+  BucketName:
+    Description: Nombre del bucket S3
+    Value: !Ref AppBucket
+    Export:
+      Name: !Sub '${StudentName}-S3-BucketName'
+  BucketArn:
+    Description: ARN del bucket S3
+    Value: !GetAtt AppBucket.Arn
+    Export:
+      Name: !Sub '${StudentName}-S3-BucketArn'
+  AppPath:
+    Description: Ruta donde se almacena el .zip de la aplicacion
+    Value: !Sub 's3://${AppBucket}/app/'
+  LogsDeployPath:
+    Description: Ruta de los logs de despliegue
+    Value: !Sub 's3://${AppBucket}/logs/deploy/'
+  LogsDebugPath:
+    Description: Ruta de los logs de depuracion
+    Value: !Sub 's3://${AppBucket}/logs/debug/'

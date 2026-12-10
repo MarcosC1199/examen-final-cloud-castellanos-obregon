@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Examen Final Cloud Computing - __STUDENT__</title>
+  <link rel="stylesheet" href="styles.css">
+  <style>:root { --accent: __COLOR__; }</style>
+</head>
+<body>
+  <header>
+    <p class="tag">CloudComputing Electiva S.A.</p>
+    <h1>Infraestructura como Código en AWS</h1>
+    <p class="sub">CloudFormation + GitHub Actions &middot; Examen Final</p>
+  </header>
+
+  <main>
+    <section class="card">
+      <h2>¿Quién respondió esta solicitud?</h2>
+      <table>
+        <tr><th>Estudiante</th><td>__STUDENT__</td></tr>
+        <tr><th>Origen</th><td>__ORIGEN__</td></tr>
+        <tr><th>Instance ID</th><td><code>__INSTANCE_ID__</code></td></tr>
+        <tr><th>Zona de disponibilidad</th><td>__AZ__</td></tr>
+        <tr><th>Versión del Launch Template</th><td><span class="badge">__VERSION__</span></td></tr>
+        <tr><th>Fecha de despliegue</th><td>__FECHA__</td></tr>
+      </table>
+      <p class="hint">Recarga la página detrás del ALB: el Instance ID y la AZ cambian porque el balanceador reparte las solicitudes entre instancias.</p>
+      <p><a class="btn" href="status.html">Ver status.html</a></p>
+    </section>
+
+    <section class="grid">
+      <div class="mini"><h3>S3</h3><p>Código en <code>app/</code>, logs en <code>logs/deploy/</code> y <code>logs/debug/</code>.</p></div>
+      <div class="mini"><h3>IAM</h3><p>Rol con mínimo privilegio: <code>s3:GetObject</code> y <code>s3:PutObject</code>.</p></div>
+      <div class="mini"><h3>ALB + ASG</h3><p>Balanceo multi-AZ, auto recuperación y Warm Pool.</p></div>
+      <div class="mini"><h3>Automatización</h3><p>Acciones programadas y Launch Template versionado.</p></div>
+    </section>
+  </main>
+
+  <footer>Universidad Francisco de Paula Santander Ocaña &middot; Ingeniería de Sistemas &middot; Cloud Computing</footer>
+</body>
+</html>
